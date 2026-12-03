@@ -6,6 +6,12 @@
 # runtime
 bot.log
 *.log
+bot.log.*
+bot.lock
+
+# backup manual
+*.bak
+*.bak[0-9]
 
 # python
 __pycache__/
