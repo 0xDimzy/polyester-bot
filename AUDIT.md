@@ -116,9 +116,10 @@ ringkasan `Alasan dilewati: ...`.
   `available`.
 * **Equity** = `trading + funding`, plus peringatan dana di funding.
 * **Retry `POST_ONLY_CROSS`** satu tick.
-* **Fallback volume** `BOT_TAKER_AFTER` (default 300 s): kalau maker tidak kena,
-  kirim limit IOC di harga touch supaya transaksi tetap terjadi. Set `0` kalau
-  tidak mau mengambil likuiditas.
+* **Taker berkala** `BOT_TAKER_AFTER` (default 45 s, dulu 300 s): tiap pair
+  mengambil likuiditas secara berkala, tidak menunggu maker kena lebih dulu,
+  supaya volume tidak pernah berhenti. Set `0` kalau tidak mau mengambil
+  likuiditas.
 * **Isolasi error per pair**: satu pair error tidak mematikan akun.
 * **Karantina policy**: pair yang ditolak `ERROR_CODE_POLICY_MARKET_DENY`
   dilewati sampai restart, tidak ditembak ulang tiap siklus.
@@ -127,7 +128,7 @@ ringkasan `Alasan dilewati: ...`.
 
 ## Catatan versi lanjutan
 
-Dua bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
+Empat bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
 
 1. **Status katalog** — SDK (jalur Connect) mengembalikan `PAIR_STATUS_ENABLED`,
    bukan `ENABLED`. Filter allowlist yang ketat membuang 25/25 pair dan bot
@@ -135,6 +136,75 @@ Dua bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
    yang ditolak hanya `DISABLED/HALT/SUSPEND/DELIST/PAUSED/CLOSED/UNSPECIFIED`.
 2. **Policy market** — API key bisa dibatasi per market
    (`ERROR_CODE_POLICY_MARKET_DENY`); pair seperti itu sekarang dikarantina.
+3. **Taker bisa match dengan order sendiri** — lihat bagian di bawah, ini yang
+   paling merugikan.
+4. **`run_account()` berhenti karena satu request menggantung** — dulu satu
+   `await` yang tidak pernah selesai membekukan seluruh worker tanpa error.
+   Sekarang tiap langkah dibungkus `asyncio.wait_for(..., BOT_STEP_TIMEOUT)`.
+
+### 3. Taker memangsa order sendiri (wash trade)
+
+`taker_hop()` lama mengirim IOC di sisi lawan **tanpa membatalkan order
+post-only kita yang sedang berdiri di sisi itu**. Urutannya:
+
+```
+book: bid 100.0  |  ask 100.1
+kita punya: BUY post-only @ 100.0   (menunggu kena)
+taker_hop() kirim: SELL IOC @ 100.0  ← match dengan BUY kita sendiri
+```
+
+Akibatnya volume tercatat, tapi itu **transaksi dengan diri sendiri**: kena fee
+di dua sisi sekaligus (maker 10 bps di order yang berdiri, taker 15 bps di IOC),
+tidak ada pihak lain yang terlibat, dan dari sisi bursa pola seperti ini justru
+yang dicari sistem anti-wash-trading. `refill_quote()` punya masalah sama:
+`market sell` bisa menghantam order beli kita sendiri.
+
+Perbaikan: sebelum mengirim IOC, order kita di sisi lawan dibatalkan dulu
+(`cancel_live`), tunggu `ORDER_DELAY`, baru kirim. Kalau pembatalan belum pasti
+berhasil, taker **dibatalkan** untuk siklus itu — lebih baik kehilangan satu
+putaran volume daripada wash trade. Arah taker juga sekarang mencoba sisi
+sebaliknya kalau saldo sisi utama tidak cukup.
+
+### 4. Faucet mengacaukan PnL
+
+Reward harian masuk ke **trading balance**, jadi equity naik mendadak. Tanpa
+penyesuaian, kenaikan itu terbaca sebagai profit dan — lebih berbahaya — kalau
+`BOT_MAX_DRAWDOWN_PCT` diisi, `equity0` yang basi membuat batas rugi salah
+hitung. Sekarang setelah klaim berhasil, `equity0` digeser sebesar perubahan
+equity pada siklus itu, sehingga deposit faucet netral terhadap PnL.
+
+Catatan teknis integrasinya: `ClaimsServiceClient` tidak diekspos langsung oleh
+`AsyncPolyester`. Klien dibuat lewat transport SDK yang sudah membawa tanda
+tangan API key:
+
+```python
+transport.create_auth_client(ClaimsServiceClient)
+```
+
+`transport` dicari dari `client.balances` / `client.orders` / `client` (atribut
+`_transport` atau `transport`) yang punya `create_auth_client`. Kalau tidak
+ketemu, auto-claim dimatikan dengan peringatan — trading tetap jalan.
+
+## Mode volume nonstop: apa yang membuatnya tidak berhenti
+
+Versi awal berhenti sendiri pada kondisi yang justru normal di testnet (rugi
+tipis, error sesekali, katalog sempat gagal). Untuk farming volume itu salah:
+yang dibutuhkan bot yang tetap hidup. Yang diubah:
+
+| Mekanisme | Efek |
+| --- | --- |
+| `BOT_MAX_DRAWDOWN_PCT=0`, `BOT_MAX_ERRORS=0`, `BOT_MAX_CYCLE_FAILS=0` | batas rugi & batas error mati; bot tidak berhenti sendiri |
+| Loop restart per akun (`BOT_RESTART_DELAY` 15 s → 2× sampai 300 s) | worker yang error dijalankan ulang; jeda di-reset kalau sempat jalan > 10 menit |
+| `asyncio.wait_for` per langkah (`BOT_STEP_TIMEOUT=90`) | request menggantung jadi `TimeoutError` yang ditangani, bukan freeze |
+| `except Exception` di level siklus | error jaringan di luar `PolyesterError` tidak mematikan worker |
+| `SIGHUP` diabaikan | SSH/terminal putus tidak mematikan bot |
+| `SIGINT`/`SIGTERM` → `task.cancel()` | berhenti rapi: order dibatalkan dulu, lalu equity akhir dicetak |
+| File lock `bot.lock` (`fcntl.flock`) | instance kedua menolak start — dua worker di satu akun saling membatalkan order |
+| `RotatingFileHandler` 10 MB × 3 | `bot.log` tidak tumbuh tanpa batas saat jalan berhari-hari |
+
+`run_account()` sekarang mengembalikan `bool`: `True` = berhenti karena memang
+diminta (`BOT_MAX_CYCLES` tercapai atau batas rugi aktif tercapai), `False` =
+perlu didaur ulang oleh loop restart.
 
 ## Batasan katalog testnet (snapshot 6 Nov 2026)
 
@@ -156,8 +226,13 @@ python tests/test_offline.py
 
 Menjalankan `run_account()` dengan client palsu (tanpa jaringan, tanpa SDK) dan
 memastikan order beli **dan** jual benar-benar dipasang, ukurannya di atas
-minimum, harganya di dalam spread, plus regresi rumus lama (0 kuotasi) dan
-karantina policy.
+minimum, harganya di dalam spread, plus regresi rumus lama (0 kuotasi),
+karantina policy, dan dua akun jalan paralel. Hasil saat ini: **10/10 lulus**.
+
+Catatan: karena `run_account()` sekarang mengembalikan `bool` (perlu daur ulang
+atau tidak), tes menangkap objek `Stats` lewat subclass sementara agar asersi
+seperti `stats.denied` tetap bisa diperiksa. Kalau nanti signature-nya berubah
+lagi, tes ini yang pertama gagal — itu memang tujuannya.
 
 Validasi encoding memakai kode SDK asli (butuh SDK terpasang, tidak mengirim
 order, tidak butuh kredensial):

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pasang bot sebagai service systemd: jalan 24/7, hidup lagi setelah crash/reboot.
-# Pakai:  bash pasang-service.sh [nama_file_bot.py]
+# Pakai:  bash install.sh [nama_file_bot.py]
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="${1:-bot.py}"

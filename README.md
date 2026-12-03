@@ -126,5 +126,7 @@ dari bursa, bukan tebakan.
 
 ## Bacaan lanjut
 
-* [INSTALASI.md](INSTALASI.md) — instalasi per OS, multi akun, jalan 24/7.
-* [AUDIT.md](AUDIT.md) — temuan audit, batasan katalog, cara uji.
+* [INSTALASI.md](INSTALASI.md) — instalasi per OS, izin API key (termasuk
+  faucet), multi akun, jalan 24/7.
+* [AUDIT.md](AUDIT.md) — temuan audit, wash trade & faucet di versi lanjutan,
+  batasan katalog, cara uji.

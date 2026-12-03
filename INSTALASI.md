@@ -135,7 +135,21 @@ POLYESTER_ACCOUNT_ID_1=...
 * aktifkan **Spot trading**;
 * pilih market yang boleh ditradingkan (kalau tidak semua, bot akan
   mengarantina pair yang ditolak);
-* set **maximum order size** yang cukup (bot memakai ±1,5% equity per order).
+* set **maximum order size** yang cukup (bot memakai ±3% equity per order,
+  `BOT_ORDER_PCT`).
+
+**Kalau mau faucet harian otomatis ikut jalan** (default `BOT_FAUCET=1`), key
+yang sama juga butuh izin klaim, dan letaknya di tab berbeda:
+
+| Yang perlu | Di mana |
+| --- | --- |
+| policy `READ_DAILY_CLAIMS` + `CLAIM_DAILY_REWARD` | API key → tab **FUNDING** → **Main Account Data** |
+| akun root sudah verifikasi X atau Discord | web app Polyester (bukan lewat bot) |
+
+Kalau salah satu belum, bot tetap trading — hanya baris faucet yang
+dimatikan sampai restart, dengan pesan langkah perbaikannya di log
+(`Faucet: SOCIAL_VERIFICATION_REQUIRED` / `PERMISSION_DENIED`). Tidak mau
+faucet sama sekali? Set `BOT_FAUCET=0`.
 
 Kalau key-nya milik subaccount, ada dua lapis izin: policy API key **dan**
 policy subaccount — keduanya harus mengizinkan.
@@ -190,6 +204,10 @@ $env:BOT_DRY_RUN="1"; $env:BOT_MAX_CYCLES="2"; python bot.py
 Yang dicari: baris `21/21 pair akan dikuotasi`, lalu banyak `[DRY] ... BUY`.
 Kalau `dipasang=0`, jangan lanjut — kirim isi `bot.log`.
 
+Mode dry run juga **tidak** mengklaim faucet (sengaja: klaim itu aksi nyata),
+jadi jangan heran kalau baris `FAUCET berhasil di-claim` baru muncul saat
+dijalankan sungguhan.
+
 ---
 
 ## 8. Jalankan sungguhan
@@ -198,10 +216,24 @@ Kalau `dipasang=0`, jangan lanjut — kirim isi `bot.log`.
 python bot.py
 ```
 
-Biarkan berjalan. Log muncul di layar dan sekaligus ditulis ke `bot.log`.
+Biarkan berjalan. Log muncul di layar dan sekaligus ditulis ke `bot.log`
+(rotasi otomatis: 10 MB per file, 3 file lama disimpan).
 
 Berhenti kapan saja dengan `Ctrl+C` — bot akan membatalkan semua order-nya
 sendiri sebelum keluar (butuh beberapa detik; jangan tutup jendela paksa).
+
+Bedanya dengan versi lama: bot ini **tidak berhenti sendiri**. Batas rugi dan
+batas error default-nya mati (`BOT_MAX_DRAWDOWN_PCT=0`, `BOT_MAX_ERRORS=0`,
+`BOT_MAX_CYCLE_FAILS=0`), akun yang error dijalankan ulang otomatis, dan kalau
+terminal/SSH putus (`SIGHUP`) bot tetap jalan. Jadi kalau ingin berhenti, ya
+`Ctrl+C` — atau `systemctl stop` kalau dipasang sebagai service.
+
+Kalau Anda lebih suka pengaman aktif, isi angkanya, misalnya:
+
+```env
+BOT_MAX_DRAWDOWN_PCT=3
+BOT_MAX_ERRORS=10
+```
 
 ---
 
@@ -230,13 +262,46 @@ Aturannya:
 3. Entri setengah terisi dilewati, akun lain tetap jalan.
 4. Setiap API key punya izin sendiri.
 
+Faucet ikut per akun: setiap akun root mengklaim reward hariannya sendiri, satu
+kali per hari UTC, dan `Stats`-nya terpisah (`faucet=N` di ringkasan tiap
+worker). Kalau reward mau dikirim ke subaccount, isi
+`BOT_FAUCET_SUBACCOUNT_ID` — tapi izin klaimnya tetap diukur dari akun root.
+
 Diagnosa per akun: `python doctor.py --account 2`.
 
 ---
 
 ## 10. Menjalankan 24/7 (opsional)
 
-**Linux/macOS, cara paling sederhana:**
+Bot ini sudah dibuat tahan putus: `SIGHUP` diabaikan, error jaringan tidak
+mematikan worker, dan akun yang berhenti dijalankan ulang sendiri. Yang masih
+kurang cuma "hidup lagi setelah reboot" — itu tugas sistem.
+
+**Linux/VPS, cara tercepat: `install.sh`**
+
+```bash
+chmod +x install.sh
+bash install.sh
+```
+
+Skrip ini mencari Python yang benar-benar punya `polyester` + `dotenv` (venv
+Anda, atau `python3` sistem), menulis unit `polybot.service`, lalu
+mengaktifkan dan menjalankannya. Selesai — tidak perlu edit file apa pun.
+
+```bash
+journalctl -u polybot -f          # lihat log
+sudo systemctl stop polybot       # berhenti (order dibatalkan dulu)
+sudo systemctl restart polybot    # mulai ulang
+```
+
+Kalau `install.sh` menolak dengan "Python dengan paket polyester tidak ketemu",
+aktifkan venv dulu di terminal yang sama, lalu ulangi:
+
+```bash
+source .venv/bin/activate && bash install.sh
+```
+
+**Linux/macOS tanpa systemd:**
 
 ```bash
 nohup .venv/bin/python bot.py >> bot.out 2>&1 &
@@ -251,13 +316,15 @@ source .venv/bin/activate && python bot.py
 # lepas: Ctrl+B lalu D   |   balik lagi: tmux attach -t polyester
 ```
 
-**systemd** (kalau pakai VPS, otomatis hidup lagi setelah reboot) — simpan
-sebagai `/etc/systemd/system/polyester-bot.service`:
+**systemd manual** (kalau tidak mau pakai `install.sh`) — simpan sebagai
+`/etc/systemd/system/polyester-bot.service`:
 
 ```ini
 [Unit]
 Description=Polyester testnet bot
 After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 User=YOUR_USER
@@ -265,6 +332,7 @@ WorkingDirectory=/home/YOUR_USER/polyester-bot
 ExecStart=/home/YOUR_USER/polyester-bot/.venv/bin/python bot.py
 Restart=always
 RestartSec=10
+TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target
@@ -275,6 +343,13 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now polyester-bot
 sudo journalctl -u polyester-bot -f
 ```
+
+> 🔒 **Jangan jalankan dua bot di folder yang sama.** Bot memakai file lock
+> (`bot.lock`), jadi instance kedua langsung menolak start dengan pesan
+> `Bot lain masih jalan di folder ini`. Ini disengaja: dua worker di satu akun
+> akan saling membatalkan order. Kalau pesan itu muncul padahal Anda yakin
+> tidak ada bot lain, hapus `bot.lock` setelah memastikan tidak ada proses
+> `bot.py` yang hidup (`ps aux | grep bot.py`).
 
 ---
 
@@ -290,6 +365,11 @@ sudo journalctl -u polyester-bot -f
 | `ERROR_CODE_POLICY_MARKET_DENY` | izin market di API key belum mencakup pair itu |
 | `Tidak ada pair berquote` | katalog gagal; jalankan `python doctor.py` |
 | `dipasang=0` di dry run | kirim 20 baris terakhir `bot.log` |
+| `Bot lain masih jalan di folder ini` | file lock aktif: ada proses `bot.py` lain (screen/tmux/service). Matikan dulu, atau hapus `bot.lock` kalau yakin tidak ada. Lock ini hanya jalan di Linux/macOS — Windows tidak punya `fcntl` |
+| `Faucet: SOCIAL_VERIFICATION_REQUIRED` | akun root belum verifikasi X/Discord di web app; klaim dimatikan sampai restart |
+| `Faucet: PERMISSION_DENIED` | policy `READ_DAILY_CLAIMS` + `CLAIM_DAILY_REWARD` belum aktif (API key → tab FUNDING) |
+| `Faucet error sementara: ...` | normal — bot coba lagi sendiri tiap `BOT_FAUCET_RETRY` (15 menit), tidak mengganggu trading |
+| `Akun X dijalankan ulang dalam N detik` | worker kena error dan sedang didaur ulang otomatis; lihat baris `WARNING` tepat di atasnya untuk penyebabnya |
 
 Masih mentok? Sertakan hasil `python doctor.py --place` atau 20–30 baris
 terakhir `bot.log` saat bertanya — dua itu hampir selalu cukup untuk menemukan
