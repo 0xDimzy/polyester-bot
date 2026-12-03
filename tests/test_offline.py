@@ -539,11 +539,25 @@ def test_policy_denied_pair_quarantined() -> None:
 
     fake = _wire(DeniedClient())
     orig_cycles, orig_delay = bot.MAX_CYCLES, bot.CYCLE_DELAY
+    orig_stats_cls = bot.Stats
+    # run_account() sekarang mengembalikan bool (perlu restart / tidak), jadi
+    # objek Stats ditangkap lewat subclass supaya `denied` masih bisa diperiksa.
+    created: list = []
+
+    class RecordingStats(orig_stats_cls):
+        def __init__(self, *a, **kw) -> None:
+            super().__init__(*a, **kw)
+            created.append(self)
+
+    bot.Stats = RecordingStats
     bot.MAX_CYCLES, bot.CYCLE_DELAY = 3, 0
     try:
-        stats = asyncio.run(bot.run_account(fake, "test"))
+        asyncio.run(bot.run_account(fake, "test"))
     finally:
+        bot.Stats = orig_stats_cls
         bot.MAX_CYCLES, bot.CYCLE_DELAY = orig_cycles, orig_delay
+
+    stats = created[-1]
 
     assert "ARB-USDT" in stats.denied, stats.denied
     assert fake.attempts.get("ARB-USDT") == 1, f"ARB dicoba {fake.attempts.get('ARB-USDT')}x"
