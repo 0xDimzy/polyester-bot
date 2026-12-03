@@ -13,8 +13,17 @@ mengejar profit besar.
 2. Membaca saldo, lalu memasang **order beli di best bid** dan **order jual di
    best ask** (post-only, jadi tidak pernah "makan" likuiditas).
 3. Menunggu order kena. Kalau 2 menit belum kena, harga diganti mengikuti book.
-4. Kalau 5 menit sama sekali tidak ada transaksi, mengambil likuiditas sekali
-   supaya volume tetap jalan (`BOT_TAKER_AFTER`).
+4. Mengambil likuiditas berkala tiap `BOT_TAKER_AFTER` detik (default 45) per
+   pair supaya volume tidak pernah berhenti; order sendiri di sisi lawan
+   dibatalkan dulu supaya tidak match dengan diri sendiri.
+5. Klaim reward harian otomatis (`BOT_FAUCET=1`) lewat ClaimsService SDK: 1x per
+   hari kalender UTC per akun, selalu cek status dulu. Reward masuk **trading**
+   balance dan tidak dihitung sebagai profit.
+
+Supaya bisa jalan 24/7: batas rugi & batas error **mati secara default**
+(`BOT_MAX_DRAWDOWN_PCT=0`, `BOT_MAX_ERRORS=0`), akun yang error dijalankan ulang
+otomatis, `SIGHUP` diabaikan, ada timeout per langkah, dan file lock mencegah dua
+bot jalan bersamaan di folder yang sama.
 
 Yang **tidak** dilakukan: menjamin untung, arbitrase, atau menebak arah harga.
 Di testnet, fee maker 10 bps sementara spread 1–12 bps, jadi tiap putaran
@@ -66,11 +75,14 @@ bot siap jalan.
 | `21/21 pair akan dikuotasi` | semua pair siap; kalau `0/25` ada masalah katalog |
 | `OK   ... (accepted)` | order diterima bursa |
 | `TERISI ... (filled)` | order kena, volume bertambah |
+| `FAUCET berhasil di-claim` | reward harian masuk trading balance |
+| `Faucet: state CLAIMED ...` | hari ini sudah diklaim; cek lagi setelah reset UTC |
 | `[DRY] ...` | mode uji, tidak ada order sungguhan |
 | `Alasan dilewati: ...` | kenapa suatu pair tidak memasang order |
 | `gagal=N` | order ditolak; lihat baris `WARNING` di atasnya |
 
-Semua log juga ditulis ke `bot.log` di folder yang sama.
+Semua log juga ditulis ke `bot.log` di folder yang sama (rotasi otomatis 10 MB,
+disimpan 3 file lama).
 
 ## Kalau ada error
 
@@ -82,6 +94,9 @@ Semua log juga ditulis ke `bot.log` di folder yang sama.
 | `ERROR_CODE_POST_ONLY_CROSS` | book bergerak saat order dikirim; bot otomatis coba ulang |
 | `UNAUTHENTICATED` | key id / private key salah, atau jam komputer melenceng > 5 detik |
 | `Tidak ada pair berquote` | katalog gagal dibaca; jalankan `python doctor.py` |
+| `Faucet: SOCIAL_VERIFICATION_REQUIRED` | akun root belum verifikasi X/Discord di web app; klaim harian dimatikan sampai restart |
+| `Faucet: PERMISSION_DENIED` | API key belum punya policy `READ_DAILY_CLAIMS` + `CLAIM_DAILY_REWARD` |
+| `Bot lain masih jalan di folder ini` | ada proses bot lain (screen/tmux/service); matikan dulu |
 
 Tidak yakin? Jalankan `python doctor.py --place` — ia mencetak kode error asli
 dari bursa, bukan tebakan.
@@ -103,6 +118,7 @@ dari bursa, bukan tebakan.
 | --- | --- |
 | `bot.py` | bot-nya |
 | `doctor.py` | alat diagnosa (tidak mengirim order kecuali `--place`) |
+| `install.sh` | pasang bot sebagai service systemd (jalan 24/7, hidup lagi setelah crash) |
 | `.env.example` | contoh konfigurasi, salin jadi `.env` |
 | `INSTALASI.md` | panduan instalasi detail + jalan 24/7 |
 | `AUDIT.md` | kenapa versi lama tidak pernah membeli (teknis) |
