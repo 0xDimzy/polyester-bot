@@ -162,6 +162,21 @@ bisa dipakai order. Pindahkan lewat menu transfer internal di aplikasi
 (funding → trading). Bot akan memberi peringatan kalau mendeteksi dana di
 funding.
 
+**Pair mana yang ditradingkan?** Diatur `BOT_QUOTES`:
+
+| Nilai | Artinya |
+| --- | --- |
+| `ALL` | semua quote yang ada di katalog (USDT, USDC, BTC) → semua pair hidup ikut |
+| `USDT,USDC` | hanya pair berquote USDT dan USDC (default) |
+| `USDT` | hanya USDT |
+
+Pair yang statusnya `DISABLED`/`HALT` di katalog tetap dilewati — itu keputusan
+bursa, bukan setelan bot. Dengan `ALL`, pair berquote BTC seperti `ETH-BTC` dan
+`XRP-BTC` ikut dikuotasi; karena sisi beli butuh saldo BTC, bot membeli sedikit
+BTC memakai USDT sekali di awal (`BOT_BOOTSTRAP_QUOTE=1`). Tidak mau bot
+mengonversi dana sendiri? Set `BOT_BOOTSTRAP_QUOTE=0` — pair itu lalu hanya bisa
+jual kalau Anda sudah punya BTC.
+
 ---
 
 ## 6. Cek koneksi & izin

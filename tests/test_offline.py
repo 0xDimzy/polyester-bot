@@ -566,6 +566,140 @@ def test_policy_denied_pair_quarantined() -> None:
           f"pair lain tetap jalan ({len(fake.created)} order)")
 
 
+def test_all_quotes_include_btc_quoted_pair() -> None:
+    """BOT_QUOTES=ALL harus ikut mengkuotasi pair berquote BTC.
+
+    Yang diuji bukan cuma "pair-nya kebaca", tapi ukuran ordernya: notional
+    dihitung dalam USDT lalu HARUS dikonversi ke satuan quote pair (BTC).
+    Tanpa konversi, order ETH-BTC jadi 300 BTC (~23 miliar USDT).
+    """
+    BTC = Decimal("76000")
+    ETH_BTC = Decimal("0.0294")
+    rows = [
+        {"symbol": "BTC-USDT", "tick_size": "0.01", "step_size": "0.00000001",
+         "min_qty_base": "0.00001", "min_notional_quote": "5",
+         "base_quantity_scale": 8, "status": "PAIR_STATUS_ENABLED"},
+        {"symbol": "ETH-BTC", "tick_size": "0.00001", "step_size": "0.000001",
+         "min_qty_base": "0.0001", "min_notional_quote": "0.0001",
+         "base_quantity_scale": 6, "status": "PAIR_STATUS_ENABLED"},
+    ]
+    books = {
+        "BTC-USDT": (BTC * Decimal("0.9997"), BTC * Decimal("1.0003")),
+        "ETH-BTC": (ETH_BTC * Decimal("0.999"), ETH_BTC * Decimal("1.001")),
+    }
+    mids = {"BTC-USDT": BTC, "ETH-BTC": ETH_BTC}
+    bals = {"USDT": Decimal("10000"), "BTC": Decimal("1"), "ETH": Decimal("1")}
+
+    class MiniCats:
+        def __init__(self) -> None:
+            self.spot_config = {"pairs": rows}
+            self._ids = {"USDT": 1, "BTC": 2, "ETH": 3}
+            self._scales = {r["symbol"]: r["base_quantity_scale"] for r in rows}
+
+        def ledger_id_for_asset(self, asset):
+            return self._ids.get(asset)
+
+        def base_quantity_scale_for_symbol(self, symbol):
+            return self._scales.get(symbol)
+
+        def symbol_for_symbol_id(self, symbol_id):
+            return None
+
+        def order_limits_for_symbol(self, symbol):
+            return None
+
+    class MiniClient:
+        def __init__(self) -> None:
+            self.catalogs = MiniCats()
+            self.created: list[dict] = []
+
+        async def wait_for_catalogs(self):
+            return None
+
+        async def orderbook_get(self, *, symbol, depth=1):
+            bid, ask = books[symbol]
+            return SimpleNamespace(
+                bids=[SimpleNamespace(price=FakePrice(int(bid * PRICE_SCALE)))],
+                asks=[SimpleNamespace(price=FakePrice(int(ask * PRICE_SCALE)))],
+            )
+
+        async def market_overview_list(self, limit=100):
+            return SimpleNamespace(markets=[
+                SimpleNamespace(symbol=s, last_price=FakePrice(int(mid * PRICE_SCALE)),
+                                index_price=FakePrice(int(mid * PRICE_SCALE)))
+                for s, mid in mids.items()
+            ])
+
+        async def balances_list(self):
+            ids = self.catalogs._ids
+            return SimpleNamespace(balances=[
+                SimpleNamespace(asset_id=ids[a], trading=_scaled(v), funding="0",
+                                reserved="0", available=_scaled(v))
+                for a, v in bals.items()
+            ])
+
+        async def fees_get_spot_fee_rates(self):
+            return SimpleNamespace(fee_rates=[
+                SimpleNamespace(symbol=s, maker_fee_rate_percent="0.02",
+                                taker_fee_rate_percent="0.05") for s in books
+            ])
+
+        async def orders_list_open(self, *, limit=100, page_token=None):
+            return SimpleNamespace(orders=[], next_page_token="")
+
+        async def orders_get(self, *, key, include_execution_history=None):
+            return SimpleNamespace(order=None)
+
+        async def orders_cancel(self, *, key, symbol=None):
+            return SimpleNamespace(status="cancelled")
+
+        async def orders_create(self, **kw):
+            price = kw["price"]
+            qty = Decimal(str(kw["qty"]))
+            self.created.append({"symbol": kw["symbol"], "side": kw["side"], "qty": qty,
+                                 "px": Decimal(price.ticks) / PRICE_SCALE,
+                                 "type": kw.get("order_type")})
+            return SimpleNamespace(status="accepted", order_id="mini")
+
+    client = MiniClient()
+    client.orders = SimpleNamespace(create=client.orders_create, cancel=client.orders_cancel,
+                                    get=client.orders_get, list_open=client.orders_list_open)
+    client.balances = SimpleNamespace(list=client.balances_list)
+    client.fees = SimpleNamespace(get_spot_fee_rates=client.fees_get_spot_fee_rates)
+    client.orderbook = SimpleNamespace(get=client.orderbook_get)
+    client.market_overview = SimpleNamespace(list=client.market_overview_list)
+
+    orig_all, orig_quotes = bot.ALL_QUOTES, list(bot.QUOTES)
+    orig_cycles = bot.MAX_CYCLES
+    bot.ALL_QUOTES, bot.MAX_CYCLES = True, 1
+    try:
+        asyncio.run(bot.run_account(client, "test"))
+    finally:
+        bot.ALL_QUOTES, bot.MAX_CYCLES = orig_all, orig_cycles
+        bot.QUOTES[:] = orig_quotes
+
+    btc_orders = [o for o in client.created if o["symbol"] == "ETH-BTC"]
+    assert btc_orders, "pair berquote BTC tidak dikuotasi sama sekali"
+
+    # equity = 10.000 USDT + 1 BTC + 1 ETH, jadi anggaran per order = 3% equity.
+    equity_usdt = Decimal("10000") + BTC + ETH_BTC * BTC
+    budget = equity_usdt * bot.ORDER_PCT / 100
+    for o in btc_orders:
+        notional_btc = o["qty"] * o["px"]
+        notional_usdt = notional_btc * BTC
+        assert budget * Decimal("0.4") < notional_usdt < budget * Decimal("1.6"), (
+            f"{o['side']} ETH-BTC ukurannya {notional_usdt} USDT, "
+            f"harusnya sekitar {budget} USDT (qty={o['qty']} @ {o['px']} BTC)"
+        )
+        # inti bug lama: notional USDT dipakai apa adanya sebagai satuan BTC
+        assert notional_btc < Decimal("1"), (
+            f"{o['side']} ETH-BTC butuh {notional_btc} BTC — notional tidak dikonversi"
+        )
+    vol = btc_orders[0]["qty"] * btc_orders[0]["px"] * BTC
+    print(f"[ok] quote ALL: ETH-BTC dikuotasi dua sisi, notional {vol:,.0f} USDT "
+          f"(~{budget:,.0f} USDT = {bot.ORDER_PCT}% equity), bukan 300 BTC")
+
+
 TESTS = [
     test_plan_quotes_inside_spread,
     test_plan_quotes_spread_1_tick,
@@ -577,6 +711,7 @@ TESTS = [
     test_bot_places_orders,
     test_policy_denied_pair_quarantined,
     test_multi_account_runs_in_parallel,
+    test_all_quotes_include_btc_quoted_pair,
 ]
 
 

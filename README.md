@@ -10,8 +10,12 @@ mengejar profit besar.
 ## Apa yang bot ini lakukan
 
 1. Membaca daftar pair dan aturan order dari katalog resmi (tick, step, minimum).
+   Dengan `BOT_QUOTES=ALL`, **semua quote** yang ada di katalog dipakai (USDT,
+   USDC, BTC), jadi semua pair yang statusnya hidup ikut ditradingkan.
 2. Membaca saldo, lalu memasang **order beli di best bid** dan **order jual di
-   best ask** (post-only, jadi tidak pernah "makan" likuiditas).
+   best ask** (post-only, jadi tidak pernah "makan" likuiditas). Ukuran order
+   dihitung dalam USDT lalu dikonversi ke satuan quote pair-nya — penting untuk
+   pair seperti `ETH-BTC`.
 3. Menunggu order kena. Kalau 2 menit belum kena, harga diganti mengikuti book.
 4. Mengambil likuiditas berkala tiap `BOT_TAKER_AFTER` detik (default 45) per
    pair supaya volume tidak pernah berhenti; order sendiri di sisi lawan
@@ -19,6 +23,9 @@ mengejar profit besar.
 5. Klaim reward harian otomatis (`BOT_FAUCET=1`) lewat ClaimsService SDK: 1x per
    hari kalender UTC per akun, selalu cek status dulu. Reward masuk **trading**
    balance dan tidak dihitung sebagai profit.
+6. Kalau quote asset sebuah pair masih kosong (mis. belum punya BTC/USDC),
+   membelinya sekali dengan USDT (`BOT_BOOTSTRAP_QUOTE=1`) supaya sisi beli
+   pair itu tidak terus dilewati.
 
 Supaya bisa jalan 24/7: batas rugi & batas error **mati secara default**
 (`BOT_MAX_DRAWDOWN_PCT=0`, `BOT_MAX_ERRORS=0`), akun yang error dijalankan ulang

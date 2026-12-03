@@ -123,12 +123,17 @@ ringkasan `Alasan dilewati: ...`.
 * **Isolasi error per pair**: satu pair error tidak mematikan akun.
 * **Karantina policy**: pair yang ditolak `ERROR_CODE_POLICY_MARKET_DENY`
   dilewati sampai restart, tidak ditembak ulang tiap siklus.
+* **Multi quote** `BOT_QUOTES=ALL`: quote diambil dari katalog (USDT, USDC,
+  BTC, ...), bukan daftar hardcode. Ukuran order dikonversi ke satuan quote
+  masing-masing pair.
+* **Bootstrap quote** `BOT_BOOTSTRAP_QUOTE=1`: quote asset yang masih nol
+  dibeli sekali dengan USDT supaya sisi beli pair itu jalan.
 * **Ringkasan alasan** tiap siklus, jadi kelihatan kenapa order tidak dipasang.
 * `sweep_expired` + `reconcile` tetap seperti aslinya (sudah benar).
 
 ## Catatan versi lanjutan
 
-Empat bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
+Lima bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
 
 1. **Status katalog** — SDK (jalur Connect) mengembalikan `PAIR_STATUS_ENABLED`,
    bukan `ENABLED`. Filter allowlist yang ketat membuang 25/25 pair dan bot
@@ -141,6 +146,8 @@ Empat bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
 4. **`run_account()` berhenti karena satu request menggantung** — dulu satu
    `await` yang tidak pernah selesai membekukan seluruh worker tanpa error.
    Sekarang tiap langkah dibungkus `asyncio.wait_for(..., BOT_STEP_TIMEOUT)`.
+5. **Notional USDT dipakai mentah sebagai satuan quote** — muncul begitu quote
+   diperluas ke BTC. Lihat bagian di bawah.
 
 ### 3. Taker memangsa order sendiri (wash trade)
 
@@ -185,6 +192,43 @@ transport.create_auth_client(ClaimsServiceClient)
 `_transport` atau `transport`) yang punya `create_auth_client`. Kalau tidak
 ketemu, auto-claim dimatikan dengan peringatan — trading tetap jalan.
 
+### 5. Notional USDT dipakai mentah sebagai satuan quote
+
+Selama bot hanya mengkuotasi pair berquote USDT, `equity * ORDER_PCT / 100`
+kebetulan sudah dalam satuan yang benar. Begitu quote diperluas ke USDC dan BTC
+(`BOT_QUOTES=ALL`), angka USDT itu dipakai apa adanya sebagai jumlah **quote**:
+
+```
+equity 2.000 USDT, ORDER_PCT 3%  ->  notional = 60
+ETH-BTC, harga 0,0294 BTC/ETH
+qty = 60 / 0,0294 = 2.041 ETH  ->  2.041 x 0,0294 = 0,06 BTC = 4.560 USDT
+```
+
+Untuk ETH-BTC selisihnya "cuma" ~76x. Untuk pair yang harganya dinyatakan
+hampir 1 BTC, hasilnya jadi ~60 BTC — pasti ditolak `INSUFFICIENT_FUNDS`, atau
+lebih buruk: lolos sebagian dan menghabiskan saldo.
+
+Perbaikan: anggaran tetap dihitung dalam USDT, lalu dibagi
+`price_in_usdt(pair.quote, refs)` sebelum masuk `Pair.size()`:
+
+```python
+notional_usdt = max(equity * ORDER_PCT / 100, pair.min_notional * quote_px * 1.05)
+notional      = notional_usdt / quote_px      # satuan quote pair ini
+```
+
+`min_notional_quote` juga dikalikan `quote_px` karena nilainya memang dalam
+satuan quote (`ETH-BTC` = `0,0001` BTC, bukan 0,0001 USDT). `refill_quote()`
+kena bug yang sama (jual aset untuk menambah quote) dan sudah diperbaiki dengan
+cara serupa. Volume di `record_fill()` dinormalkan ke USDT supaya ringkasan
+tidak mencampur satuan BTC dan USDT.
+
+**Catatan operasional:** memperluas quote belum cukup. Sisi beli butuh saldo di
+quote pair itu sendiri, sedangkan deposit dan reward faucet masuk sebagai USDT —
+tanpa langkah tambahan, pair berquote BTC/USDC tetap "dilewati" walau
+spread-nya bagus. `ensure_quote_balances()` (`BOT_BOOTSTRAP_QUOTE=1`) membeli
+quote yang masih nol sekali seukuran `BOT_ORDER_PCT` equity, memakai market buy
+di `{quote}-USDT`, setelah membatalkan order jual sendiri di pair itu.
+
 ## Mode volume nonstop: apa yang membuatnya tidak berhenti
 
 Versi awal berhenti sendiri pada kondisi yang justru normal di testnet (rugi
@@ -209,6 +253,9 @@ perlu didaur ulang oleh loop restart.
 ## Batasan katalog testnet (snapshot 6 Nov 2026)
 
 * 25 pair: 20 USDT, 3 USDC, 2 BTC.
+* `minNotionalQuote = 5` untuk semua pair berquote USDT/USDC, tapi **0,0001**
+  untuk pair berquote BTC (`ETH-BTC`, `XRP-BTC`) — satuannya mengikuti quote.
+* `ETH-BTC` dan `XRP-BTC` hidup; `BTC-USDC` berstatus `DISABLED`.
 * `minNotionalQuote = 5` untuk semua pair.
 * `minQtyBase` bervariasi: `ARB=1`, `BONK=100000`, `BTC=0.00001`.
 * `SHIB`/`BONK` punya `baseQuantityScale = 0` (qty integer).

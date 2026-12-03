@@ -71,7 +71,18 @@ def _dec(name: str, default: str) -> Decimal:
 API_URL = os.getenv("POLYESTER_API_URL", "").strip()
 WS_URL = os.getenv("POLYESTER_WS_URL", "").strip()
 
-QUOTES = [q.strip().upper() for q in os.getenv("BOT_QUOTES", "USDT,USDC").split(",") if q.strip()]
+# Quote yang dikuotasi. "ALL" (atau kosong) = ambil semua quote yang ada di
+# katalog, termasuk yang jarang dipakai seperti BTC. Contoh: USDT,USDC,BTC.
+_QUOTES_RAW = [q.strip().upper() for q in os.getenv("BOT_QUOTES", "USDT,USDC").split(",") if q.strip()]
+ALL_QUOTES = not _QUOTES_RAW or "ALL" in _QUOTES_RAW
+QUOTES: list[str] = [] if ALL_QUOTES else _QUOTES_RAW
+# Isi quote asset yang masih kosong (USDC/BTC) dari USDT supaya sisi beli pair
+# berquote itu ikut jalan. Tanpa ini pair selain USDT tidak pernah membeli.
+BOOTSTRAP_QUOTE = _env_bool("BOT_BOOTSTRAP_QUOTE", "1")
+# Aset yang dianggap "kas" (bukan inventory yang mau ditimbun). BTC sengaja TIDAK
+# masuk: BTC dipakai sebagai quote di ETH-BTC, tapi di BTC-USDT BTC tetap aset
+# yang di-inventory-kan — kalau ikut jadi kas, pair BTC-USDT cuma bisa jual.
+CASH = {q for q in ("USDT", "USDC") if ALL_QUOTES or q in QUOTES} or {"USDT"}
 PAIRS_FILTER = [p.strip() for p in os.getenv("BOT_PAIRS", "").split(",") if p.strip()]
 DRY_RUN = _env_bool("BOT_DRY_RUN", "0")
 CANCEL_ON_START = _env_bool("BOT_CANCEL_ON_START", "1")
@@ -124,6 +135,9 @@ LEDGER_SCALE = Decimal(10) ** 18
 PRICE_DIVISOR = Decimal(10) ** 9
 
 log = logging.getLogger("bot")
+# Harga acuan terakhir (symbol -> harga). Dipakai untuk menormalkan volume ke
+# USDT saat pair berquote selain USDT (mis. ETH-BTC).
+LAST_REFS: dict[str, tuple[Decimal, bool]] = {}
 
 
 # ----------------------------------------------------------------------------
@@ -377,6 +391,7 @@ async def fetch_refs(client) -> dict[str, tuple[Decimal, bool]]:
         ref = last or idx
         if ref > 0:
             refs[sym] = (ref, True)
+    LAST_REFS.update(refs)
     return refs
 
 
@@ -575,7 +590,10 @@ async def record_fill(client, stats: Stats, lv: Live) -> None:
     if cum > 0:
         avg = real(o.avg_px) if o.avg_px is not None else Decimal(lv.ticks) / PRICE_DIVISOR
         stats.fills += 1
-        stats.volume += cum * avg
+        # Volume selalu dicatat dalam USDT supaya pair berquote BTC/USDC tidak
+        # mencampur satuan di ringkasan.
+        qpx = price_in_usdt(lv.symbol.partition("-")[2], LAST_REFS) or Decimal(1)
+        stats.volume += cum * avg * qpx
         stats.last_fill[lv.symbol] = time.monotonic()
         log.info("TERISI %s %s %s/%s @ %s (%s)", lv.symbol, lv.side.upper(), fmt(cum), fmt(lv.qty),
                  fmt(avg), o.status)
@@ -742,6 +760,28 @@ async def place_market_sell(client, stats: Stats, pair: Pair, qty: Decimal) -> b
         await asyncio.sleep(ORDER_DELAY)
 
 
+async def place_market_buy(client, stats: Stats, pair: Pair, qty: Decimal) -> bool:
+    """Beli pakai market — dipakai untuk mengisi quote asset yang kosong."""
+    label = f"{pair.symbol} BUY  qty={fmt(qty)} MARKET"
+    if DRY_RUN:
+        log.info("[DRY] %s", label)
+        return True
+    try:
+        res = await client.orders.create(
+            symbol=pair.symbol, side="buy", order_type="market", qty=format(qty, "f"),
+            max_slippage_bps=SLIPPAGE_BPS, client_order_id=f"{PREFIX}{uuid4().hex[:20]}",
+        )
+        stats.refills += 1
+        log.info("OK   %s (%s)", label, res.status)
+        return True
+    except PolyesterApiError as e:
+        stats.failed += 1
+        log.warning("GAGAL %s -> %s", label, err_text(e))
+        return False
+    finally:
+        await asyncio.sleep(ORDER_DELAY)
+
+
 async def top_of_book(client, symbol: str):
     book = await client.orderbook.get(symbol=symbol, depth=1)
     bid = book.bids[0].price if book.bids else None
@@ -842,7 +882,19 @@ async def quote_pair(client, stats, pair, bal, refs, equity, targets, per_asset,
         return
 
     mid = (bid_d + ask_d) / 2
-    notional = max(equity * ORDER_PCT / 100, pair.min_notional * Decimal("1.05"))
+    # Equity & min notional dihitung dalam USDT, tapi ukuran order harus dalam
+    # satuan quote pair ini (ETH-BTC -> BTC, ETH-USDC -> USDC). Tanpa konversi
+    # ini, order di pair berquote BTC jadi ~harga BTC kali terlalu besar.
+    quote_px = price_in_usdt(pair.quote, refs)
+    if quote_px is None or quote_px <= 0:
+        stats.skipped += 1
+        stats.reasons["harga quote tidak terbaca"] += 1
+        explain(stats, f"{pair.symbol}:quotepx",
+                "%s: harga %s tidak terbaca, ukuran order tidak bisa dihitung",
+                pair.symbol, pair.quote)
+        return
+    notional_usdt = max(equity * ORDER_PCT / 100, pair.min_notional * quote_px * Decimal("1.05"))
+    notional = notional_usdt / quote_px          # satuan quote pair ini
 
     # --- pertahankan order yang masih wajar, batalkan yang sudah tidak pas ---
     keep: set[str] = set()
@@ -864,7 +916,7 @@ async def quote_pair(client, stats, pair, bal, refs, equity, targets, per_asset,
     # --- inventory ---
     target = targets.get(pair.base, Decimal(0))
     cur = per_asset.get(pair.base, Decimal(0))
-    target = max(target, notional * 3)
+    target = max(target, notional_usdt * 3)
     ratio = cur / target if target > 0 else Decimal(1)
     allow_buy = ratio < 1 + INV_BAND
     allow_sell = ratio > 1 - INV_BAND
@@ -956,7 +1008,7 @@ async def refill_quote(client, stats, pairs, bal, refs, equity, per_asset, targe
     by_symbol = {p.symbol: p for p in pairs}
     cands = []
     for asset, b in bal.items():
-        if asset in QUOTES:
+        if asset in CASH:
             continue
         px = price_in_usdt(asset, refs)
         if px is None or b["available"] <= 0:
@@ -980,7 +1032,11 @@ async def refill_quote(client, stats, pairs, bal, refs, equity, per_asset, targe
             log.info("%s: spread %.0f bps terlalu lebar untuk jual cepat, coba aset lain", pair.symbol, sp)
             continue
         sell_value = min(need, value * REFILL_MAX_FRAC)
-        qty = pair.size(sell_value, bid_d, bal[asset]["available"])
+        qpx = price_in_usdt(pair.quote, refs)
+        if qpx is None or qpx <= 0:
+            continue
+        # `need` dan `value` dalam USDT; ukuran order harus dalam satuan quote.
+        qty = pair.size(sell_value / qpx, bid_d, bal[asset]["available"])
         if qty <= 0:
             continue
         # Jangan jual ke order beli sendiri: batalkan dulu.
@@ -989,10 +1045,62 @@ async def refill_quote(client, stats, pairs, bal, refs, equity, per_asset, targe
             continue
         if await place_market_sell(client, stats, pair, qty):
             proceeds = qty * bid_d
-            need -= proceeds
+            need -= proceeds * qpx
             bal[asset]["available"] -= qty
             bal[pair.quote]["available"] += proceeds * Decimal("0.998")
             done += 1
+
+
+async def ensure_quote_balances(client, stats, pairs, bal, refs, equity) -> None:
+    """Isi quote asset yang masih kosong (USDC, BTC, ...) memakai USDT.
+
+    Kenapa perlu: sisi beli sebuah pair butuh saldo di quote-nya sendiri,
+    sedangkan deposit dan reward faucet masuk sebagai USDT. Tanpa langkah ini
+    pair berquote USDC/BTC akan "dilewati" terus walaupun spread-nya bagus.
+    Beli sekali seukuran BOT_ORDER_PCT equity per quote asset, lalu siklus
+    berikutnya pair itu sudah bisa dikuotasi dua sisi.
+    """
+    if DRY_RUN or not BOOTSTRAP_QUOTE:
+        return
+    usdt = bal.get("USDT", {}).get("available", Decimal(0))
+    if usdt <= 0:
+        return
+    by_symbol = {p.symbol: p for p in pairs}
+    budget_usdt = equity * ORDER_PCT / 100
+    for q in QUOTES:
+        if q == "USDT":
+            continue
+        if bal.get(q, {}).get("available", Decimal(0)) > 0:
+            continue
+        pair = by_symbol.get(f"{q}-USDT")
+        if pair is None:
+            continue
+        if usdt < budget_usdt:
+            return
+        try:
+            bid, ask = await top_of_book(client, pair.symbol)
+        except PolyesterError as e:
+            slog("Bootstrap %s: gagal baca book (%s)", q, err_text(e))
+            continue
+        if bid is None or ask is None:
+            continue
+        ask_d = real(ask)
+        if spread_bps(real(bid), ask_d) > MAX_TAKER_SPREAD_BPS:
+            continue
+        qty = pair.size(budget_usdt, ask_d, usdt * Decimal("0.98") / ask_d)
+        if qty <= 0:
+            continue
+        # Jangan match dengan order jual sendiri di pair sumber.
+        own = [v.coid for v in stats.live.values() if v.symbol == pair.symbol and v.side == "sell"]
+        if not all([await cancel_live(client, stats, bal, c) for c in own]):
+            continue
+        if await place_market_buy(client, stats, pair, qty):
+            spent = qty * ask_d
+            usdt -= spent
+            bal["USDT"]["available"] -= spent
+            bal[q]["available"] += qty
+            log.info("Bootstrap %s: beli %s %s (%s USDT) supaya pair berquote %s bisa membeli.",
+                     q, fmt(qty), q, fmt(spent, 2), q)
 
 
 # ----------------------------------------------------------------------------
@@ -1033,9 +1141,14 @@ async def run_account(client, account_name: str, account_id: str = "") -> bool:
     await asyncio.wait_for(client.wait_for_catalogs(), STEP_TIMEOUT)
 
     all_pairs = load_pairs(client)
+    if ALL_QUOTES:
+        found = sorted({p.quote for p in all_pairs}, key=lambda q: (q != "USDT", q != "USDC", q))
+        if found and found != QUOTES:
+            QUOTES[:] = found
+        log.info("BOT_QUOTES=ALL -> %d quote dipakai: %s", len(QUOTES), ", ".join(QUOTES) or "-")
     pairs = [p for p in all_pairs if p.quote in QUOTES]
     if not pairs:
-        log.error("Tidak ada pair berquote %s.", "/".join(QUOTES))
+        log.error("Tidak ada pair berquote %s.", "/".join(QUOTES) or "(kosong)")
         return False
     assets = {a for p in pairs for a in (p.base, p.quote)}
     maker_bps = await load_maker_fees(client)
@@ -1045,8 +1158,9 @@ async def run_account(client, account_name: str, account_id: str = "") -> bool:
                  fmt(max(vals), 2))
     else:
         log.warning("Fee maker tidak terbaca, memakai default %s bps.", DEFAULT_MAKER_BPS)
-    log.info("Mulai. dry_run=%s | %d pair | order=%s%% equity | mode=%s | spread min=%s bps | faucet=%s",
-             DRY_RUN, len(pairs), ORDER_PCT, "profit" if PROFITABLE_ONLY else "volume",
+    log.info("Mulai. dry_run=%s | %d pair | quote=%s | order=%s%% equity | mode=%s | spread min=%s bps | faucet=%s",
+             DRY_RUN, len(pairs), ",".join(QUOTES) or "-", ORDER_PCT,
+             "profit" if PROFITABLE_ONLY else "volume",
              fmt(MIN_SPREAD_BPS, 1), "on" if FAUCET else "off")
 
     own, foreign = await list_own_open(client)
@@ -1077,7 +1191,7 @@ async def run_account(client, account_name: str, account_id: str = "") -> bool:
     unvalued = [a for a in assets if a not in per_asset0]
     if unvalued:
         log.warning("Aset tanpa harga acuan (tidak dihitung): %s", ", ".join(sorted(unvalued)))
-    targets = {a: v for a, v in per_asset0.items() if a not in QUOTES}
+    targets = {a: v for a, v in per_asset0.items() if a not in CASH}
     log.info("Equity awal: %s USDT. Target inventory: %s", fmt(equity0, 2),
              ", ".join(f"{a}={fmt(v, 1)}" for a, v in sorted(targets.items(), key=lambda kv: -kv[1])[:8])
              or "-")
@@ -1135,6 +1249,13 @@ async def run_account(client, account_name: str, account_id: str = "") -> bool:
                         STEP_TIMEOUT)
                 except (PolyesterError, asyncio.TimeoutError) as e:
                     log.warning("Pendanaan gagal: %s", err_text(e))
+
+                try:
+                    await asyncio.wait_for(
+                        ensure_quote_balances(client, stats, pairs, bal, refs, equity),
+                        STEP_TIMEOUT)
+                except (PolyesterError, asyncio.TimeoutError) as e:
+                    log.warning("Bootstrap quote gagal: %s", err_text(e))
 
                 for pair in pairs:
                     if pair.symbol in stats.denied:
