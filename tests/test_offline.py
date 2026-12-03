@@ -256,9 +256,14 @@ class FakeClient:
             raise FakeApiError("post only would cross", code="ERROR_CODE_POST_ONLY_CROSS")
         qty = Decimal(str(kw["qty"]))
         assert qty > 0, "qty harus > 0"
-        price = kw["price"]
-        assert isinstance(price, FakePrice), "price harus Price"
-        px = Decimal(price.ticks) / PRICE_SCALE
+        price = kw.get("price")
+        if price is None:
+            # market order (dipakai refill/bootstrap): harga efektif = sisi book
+            bid, ask = await self._book(kw["symbol"])
+            px = ask if kw["side"] == "buy" else bid
+        else:
+            assert isinstance(price, FakePrice), "price harus Price"
+            px = Decimal(price.ticks) / PRICE_SCALE
         row = next(p for p in PAIRS if p[0] == kw["symbol"])
         notional = qty * px
         assert notional >= row[5], f"notional {notional} < min {row[5]} di {kw['symbol']}"
@@ -272,7 +277,7 @@ class FakeClient:
             symbol_id=[p[0] for p in PAIRS].index(kw["symbol"]) + 1,
             status="accepted",
             cum_qty=FakeQty(qty),
-            avg_px=FakePrice(price.ticks),
+            avg_px=FakePrice(int(px * PRICE_SCALE)),
         )
         self._open[coid] = order
         return SimpleNamespace(status="accepted", order_id=coid, client_order_id=coid)
@@ -700,6 +705,42 @@ def test_all_quotes_include_btc_quoted_pair() -> None:
           f"(~{budget:,.0f} USDT = {bot.ORDER_PCT}% equity), bukan 300 BTC")
 
 
+def test_kas_tipis_semua_pair_tetap_dapat_order() -> None:
+    """Kas cuma 120 USDT untuk 4 pair: jangan habis di pair pertama.
+
+    Ini bug yang muncul di log VPS: `quote available=0.71` lalu separuh pair
+    "tidak bisa beli", karena tiap pair memakai ORDER_PCT equity apa adanya.
+    """
+
+    class ThinClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self._bals["USDT"] = Decimal("120")
+
+    fake = _wire(ThinClient())
+    orig_cycles, orig_delay = bot.MAX_CYCLES, bot.CYCLE_DELAY
+    orig_min = bot.QUOTE_MIN_PCT
+    bot.MAX_CYCLES, bot.CYCLE_DELAY = 1, 0
+    bot.QUOTE_MIN_PCT = Decimal("0")     # matikan pendanaan: kas tetap 120
+    try:
+        asyncio.run(bot.run_account(fake, "test"))
+    finally:
+        bot.MAX_CYCLES, bot.CYCLE_DELAY = orig_cycles, orig_delay
+        bot.QUOTE_MIN_PCT = orig_min
+
+    buys = [o for o in fake.created if o["side"] == "buy"]
+    symbols = {o["symbol"] for o in buys}
+    assert len(symbols) == len(PAIRS), (
+        f"hanya {len(symbols)}/{len(PAIRS)} pair dapat order beli: {sorted(symbols)}"
+    )
+    spent = sum((o["qty"] * o["px"] for o in buys), Decimal(0))
+    assert spent <= Decimal("120"), f"belanja {spent} USDT melebihi kas 120 USDT"
+    biggest = max(o["qty"] * o["px"] for o in buys)
+    assert biggest <= Decimal("30"), f"satu order {biggest} USDT terlalu besar, kas tidak dibagi"
+    print(f"[ok] kas tipis: {len(symbols)}/{len(PAIRS)} pair tetap dapat order beli, "
+          f"total {spent:.2f} USDT dari 120 (terbesar {biggest:.2f})")
+
+
 TESTS = [
     test_plan_quotes_inside_spread,
     test_plan_quotes_spread_1_tick,
@@ -712,6 +753,7 @@ TESTS = [
     test_policy_denied_pair_quarantined,
     test_multi_account_runs_in_parallel,
     test_all_quotes_include_btc_quoted_pair,
+    test_kas_tipis_semua_pair_tetap_dapat_order,
 ]
 
 

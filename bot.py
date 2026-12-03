@@ -849,7 +849,8 @@ async def report_pairs(client, pairs, maker_bps) -> None:
              "cari profit" if PROFITABLE_ONLY else "volume")
 
 
-async def quote_pair(client, stats, pair, bal, refs, equity, targets, per_asset, maker_bps) -> None:
+async def quote_pair(client, stats, pair, bal, refs, equity, targets, per_asset, maker_bps,
+                     budget_usdt: Decimal | None = None) -> None:
     try:
         bid, ask = await top_of_book(client, pair.symbol)
     except PolyesterError as e:
@@ -893,7 +894,10 @@ async def quote_pair(client, stats, pair, bal, refs, equity, targets, per_asset,
                 "%s: harga %s tidak terbaca, ukuran order tidak bisa dihitung",
                 pair.symbol, pair.quote)
         return
-    notional_usdt = max(equity * ORDER_PCT / 100, pair.min_notional * quote_px * Decimal("1.05"))
+    # Anggaran per order: `budget_usdt` dari pair_budgets() supaya kas dibagi
+    # rata ke semua pair berquote sama, bukan dihabiskan pair pertama.
+    budget = budget_usdt if budget_usdt is not None else equity * ORDER_PCT / 100
+    notional_usdt = max(budget, pair.min_notional * quote_px * Decimal("1.05"))
     notional = notional_usdt / quote_px          # satuan quote pair ini
 
     # --- pertahankan order yang masih wajar, batalkan yang sudah tidak pas ---
@@ -995,60 +999,103 @@ async def taker_hop(client, stats, pair, bid, ask, bid_d, ask_d, notional, ratio
 
 
 async def refill_quote(client, stats, pairs, bal, refs, equity, per_asset, targets) -> None:
-    quote_avail = sum((bal[q]["available"] * price_in_usdt(q, refs) for q in QUOTES if q in bal
-                       and price_in_usdt(q, refs) is not None), Decimal(0))
-    if quote_avail >= equity * QUOTE_MIN_PCT / 100:
-        return
-    need = equity * QUOTE_TARGET_PCT / 100 - quote_avail
-    if need <= 0:
-        return
-    log.info("Modal quote tipis (%s USDT = %.1f%% equity). Perlu menambah ~%s USDT.",
-             fmt(quote_avail, 2), quote_avail / equity * 100 if equity else 0, fmt(need, 2))
+    """Pastikan tiap quote "kas" punya dana untuk sisi beli.
 
+    Dua hal yang penting di sini:
+
+    * Diukur dari saldo **trading** (bukan `available`). Dana yang sedang
+      terkunci di order tetap milik kita — kalau diukur dari `available`,
+      bot akan menjual inventori terus-menerus hanya karena ordernya terbuka.
+    * Dicek **per quote asset**. Punya banyak BTC tidak membantu pair berquote
+      USDT: itu bug lama yang membuat USDT habis (0,71) sementara total quote
+      terlihat 33% equity sehingga pendanaan tidak pernah jalan.
+    """
     by_symbol = {p.symbol: p for p in pairs}
-    cands = []
-    for asset, b in bal.items():
-        if asset in CASH:
+    # Hanya quote kas utama (USDT, lalu USDC). Mengisi SEMUA quote ke
+    # QUOTE_TARGET_PCT berarti menjual inventori berkali-kali hanya demi quote
+    # yang pair-nya sedikit (USDC 2 pair, BTC 2 pair) — pemborosan fee taker.
+    primary = next((q for q in ("USDT", "USDC") if q in QUOTES and q in bal), None)
+    if primary is None:
+        return
+    for q in (primary,):
+        qpx = price_in_usdt(q, refs)
+        if qpx is None or qpx <= 0 or q not in bal:
             continue
-        px = price_in_usdt(asset, refs)
-        if px is None or b["available"] <= 0:
+        have = (bal[q]["total"] - bal[q]["funding"]) * qpx
+        if have >= equity * QUOTE_MIN_PCT / 100:
             continue
-        sym = next((f"{asset}-{q}" for q in QUOTES if f"{asset}-{q}" in by_symbol), None)
-        if sym is None:
+        need = equity * QUOTE_TARGET_PCT / 100 - have
+        if need <= 0:
             continue
-        cands.append((b["available"] * px, asset, by_symbol[sym]))
-    cands.sort(key=lambda c: c[0], reverse=True)
+        log.info("Kas %s tipis (%s USDT = %.1f%% equity). Perlu menambah ~%s USDT.",
+                 q, fmt(have, 2), have / equity * 100 if equity else 0, fmt(need, 2))
 
-    done = 0
-    for value, asset, pair in cands:
-        if need <= 1 or done >= REFILL_MAX_ORDERS:
-            break
-        bid, ask = await top_of_book(client, pair.symbol)
-        if bid is None or ask is None:
+        cands = []
+        for asset, b in bal.items():
+            if asset in CASH:
+                continue
+            px = price_in_usdt(asset, refs)
+            if px is None or b["available"] <= 0:
+                continue
+            pair = by_symbol.get(f"{asset}-{q}")
+            if pair is None:
+                continue
+            cands.append((b["available"] * px, asset, pair))
+        cands.sort(key=lambda c: c[0], reverse=True)
+
+        done = 0
+        for value, asset, pair in cands:
+            if need <= 1 or done >= REFILL_MAX_ORDERS:
+                break
+            bid, ask = await top_of_book(client, pair.symbol)
+            if bid is None or ask is None:
+                continue
+            bid_d, ask_d = real(bid), real(ask)
+            sp = spread_bps(bid_d, ask_d)
+            if sp > MAX_TAKER_SPREAD_BPS:
+                log.info("%s: spread %.0f bps terlalu lebar untuk jual cepat, coba aset lain",
+                         pair.symbol, sp)
+                continue
+            sell_value = min(need, value * REFILL_MAX_FRAC)
+            # `need` dan `value` dalam USDT; ukuran order harus dalam satuan quote.
+            qty = pair.size(sell_value / qpx, bid_d, bal[asset]["available"])
+            if qty <= 0:
+                continue
+            # Jangan jual ke order beli sendiri: batalkan dulu.
+            own_buys = [v.coid for v in stats.live.values()
+                        if v.symbol == pair.symbol and v.side == "buy"]
+            if not all([await cancel_live(client, stats, bal, c) for c in own_buys]):
+                continue
+            if await place_market_sell(client, stats, pair, qty):
+                proceeds = qty * bid_d
+                need -= proceeds * qpx
+                bal[asset]["available"] -= qty
+                bal[pair.quote]["available"] += proceeds * Decimal("0.998")
+                done += 1
+
+
+def pair_budgets(bal, refs, equity, pairs) -> dict[str, Decimal]:
+    """Anggaran per order (USDT) untuk tiap quote asset.
+
+    Kalau semua pair memakai `ORDER_PCT` apa adanya, pair pertama menghabiskan
+    kas dan pair terakhir tidak kebagian — persis yang terlihat di log
+    (`quote available=0.71` lalu 8 pair terakhir "tidak bisa beli"). Anggaran
+    dibagi rata ke jumlah pair berquote itu, dibatasi `ORDER_PCT`.
+    """
+    base = equity * ORDER_PCT / 100
+    out: dict[str, Decimal] = {}
+    for q in QUOTES:
+        if q not in bal:
             continue
-        bid_d, ask_d = real(bid), real(ask)
-        sp = spread_bps(bid_d, ask_d)
-        if sp > MAX_TAKER_SPREAD_BPS:
-            log.info("%s: spread %.0f bps terlalu lebar untuk jual cepat, coba aset lain", pair.symbol, sp)
-            continue
-        sell_value = min(need, value * REFILL_MAX_FRAC)
-        qpx = price_in_usdt(pair.quote, refs)
+        qpx = price_in_usdt(q, refs)
         if qpx is None or qpx <= 0:
             continue
-        # `need` dan `value` dalam USDT; ukuran order harus dalam satuan quote.
-        qty = pair.size(sell_value / qpx, bid_d, bal[asset]["available"])
-        if qty <= 0:
+        n = sum(1 for p in pairs if p.quote == q)
+        if n <= 0:
             continue
-        # Jangan jual ke order beli sendiri: batalkan dulu.
-        own_buys = [v.coid for v in stats.live.values() if v.symbol == pair.symbol and v.side == "buy"]
-        if not all([await cancel_live(client, stats, bal, c) for c in own_buys]):
-            continue
-        if await place_market_sell(client, stats, pair, qty):
-            proceeds = qty * bid_d
-            need -= proceeds * qpx
-            bal[asset]["available"] -= qty
-            bal[pair.quote]["available"] += proceeds * Decimal("0.998")
-            done += 1
+        cash = bal[q]["available"] * qpx
+        out[q] = min(base, cash * Decimal("0.95") / n)
+    return out
 
 
 async def ensure_quote_balances(client, stats, pairs, bal, refs, equity) -> None:
@@ -1257,13 +1304,16 @@ async def run_account(client, account_name: str, account_id: str = "") -> bool:
                 except (PolyesterError, asyncio.TimeoutError) as e:
                     log.warning("Bootstrap quote gagal: %s", err_text(e))
 
+                # Anggaran dibagi rata per quote asset, dihitung sekali per
+                # siklus supaya pair terakhir tidak kehabisan kas.
+                budgets = pair_budgets(bal, refs, equity, pairs)
                 for pair in pairs:
                     if pair.symbol in stats.denied:
                         continue
                     try:
                         await asyncio.wait_for(
                             quote_pair(client, stats, pair, bal, refs, equity, targets,
-                                       per_asset, maker_bps),
+                                       per_asset, maker_bps, budgets.get(pair.quote)),
                             STEP_TIMEOUT)
                     except PolyesterAuthError as e:
                         code = str(getattr(e, "code", "") or "")

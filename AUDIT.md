@@ -133,7 +133,7 @@ ringkasan `Alasan dilewati: ...`.
 
 ## Catatan versi lanjutan
 
-Lima bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
+Enam bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
 
 1. **Status katalog** — SDK (jalur Connect) mengembalikan `PAIR_STATUS_ENABLED`,
    bukan `ENABLED`. Filter allowlist yang ketat membuang 25/25 pair dan bot
@@ -148,6 +148,8 @@ Lima bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
    Sekarang tiap langkah dibungkus `asyncio.wait_for(..., BOT_STEP_TIMEOUT)`.
 5. **Notional USDT dipakai mentah sebagai satuan quote** — muncul begitu quote
    diperluas ke BTC. Lihat bagian di bawah.
+6. **Kas habis di pair pertama + pendanaan buta per-quote** — muncul di log VPS
+   saat 19 pair berquote USDT memperebutkan kas 33% equity. Lihat bagian 6.
 
 ### 3. Taker memangsa order sendiri (wash trade)
 
@@ -228,6 +230,29 @@ tanpa langkah tambahan, pair berquote BTC/USDC tetap "dilewati" walau
 spread-nya bagus. `ensure_quote_balances()` (`BOT_BOOTSTRAP_QUOTE=1`) membeli
 quote yang masih nol sekali seukuran `BOT_ORDER_PCT` equity, memakai market buy
 di `{quote}-USDT`, setelah membatalkan order jual sendiri di pair itu.
+
+### 6. Kas habis di pair pertama, dan pendanaan buta per-quote
+
+Gejala dari log VPS: `quote available=0.71` lalu 8 pair terakhir
+"tidak bisa beli", padahal ringkasan equity mencetak `quote 592 (33%)`.
+
+Dua sebab terpisah:
+
+1. **Ukuran order tidak pernah menyesuaikan kas.** `notional = equity ×
+   ORDER_PCT / 100` dipakai untuk *setiap* pair. Dengan 19 pair berquote USDT
+   dan `ORDER_PCT=3`, kebutuhan sisi beli = 57% equity, sedangkan kas hanya
+   33%. Pair pertama menghabiskan USDT, pair ke-12 dan seterusnya dapat nol.
+2. **`refill_quote()` menjumlahkan semua quote dan memakai `available`.**
+   592 USDT (sebagian berupa BTC/USDC) dianggap aman karena di atas 8% equity,
+   padahal USDT tinggal 0,71 — dan USDC/BTC tidak bisa dipakai membeli pair
+   berquote USDT. Memakai `available` juga salah arah: dana yang terkunci di
+   order tetap milik kita, jadi angka itu selalu rendah saat order terbuka.
+
+Perbaikan: `pair_budgets()` menghitung anggaran per order per quote asset
+(`min(ORDER_PCT, kas × 0,95 / jumlah pair berquote itu)`), dan `refill_quote()`
+sekarang dicek **per quote kas** memakai saldo **trading** (`total − funding`),
+bukan `available`. Efeknya di tes: kas 120 USDT untuk 4 pair → 4/4 pair tetap
+dapat order beli, 28,50 USDT masing-masing, total 113,99.
 
 ## Mode volume nonstop: apa yang membuatnya tidak berhenti
 

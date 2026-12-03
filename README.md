@@ -15,7 +15,9 @@ mengejar profit besar.
 2. Membaca saldo, lalu memasang **order beli di best bid** dan **order jual di
    best ask** (post-only, jadi tidak pernah "makan" likuiditas). Ukuran order
    dihitung dalam USDT lalu dikonversi ke satuan quote pair-nya — penting untuk
-   pair seperti `ETH-BTC`.
+   pair seperti `ETH-BTC`. Anggarannya dibagi rata ke jumlah pair berquote sama
+   (`min(BOT_ORDER_PCT, kas × 0,95 / jumlah pair)`), jadi kas tidak habis di
+   pair pertama dan pair terakhir tetap kebagian.
 3. Menunggu order kena. Kalau 2 menit belum kena, harga diganti mengikuti book.
 4. Mengambil likuiditas berkala tiap `BOT_TAKER_AFTER` detik (default 45) per
    pair supaya volume tidak pernah berhenti; order sendiri di sisi lawan
