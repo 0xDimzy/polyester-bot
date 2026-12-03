@@ -334,6 +334,10 @@ class Stats:
     reasons: Counter = field(default_factory=Counter)
     # pair yang ditolak permanen oleh policy API key (symbol -> kode error)
     denied: dict = field(default_factory=dict)
+    # sisi yang ditolak policy (symbol -> kode). Terpisah dari `denied` karena
+    # sering hanya SATU sisi yang ditolak: WLD-USDT jual jalan, beli ditolak.
+    denied_buy: dict = field(default_factory=dict)
+    denied_sell: dict = field(default_factory=dict)
     # faucet
     faucet_claims: int = 0
     faucet_next: float = 0.0       # time.monotonic() kapan boleh claim lagi
@@ -343,6 +347,9 @@ class Stats:
     def line(self) -> str:
         mins = (time.time() - self.started) / 60
         extra = f" ditolak-policy={len(self.denied)}" if self.denied else ""
+        sides = len(self.denied_buy) + len(self.denied_sell)
+        if sides:
+            extra += f" ditolak-sisi={sides}"
         return (
             f"{mins:.1f} mnt | order dipasang={self.placed} aktif={len(self.live)} gagal={self.failed} "
             f"terisi={self.fills} volume={fmt(self.volume, 2)} taker={self.takers} "
@@ -678,6 +685,33 @@ async def cancel_own(client, own: list) -> int:
     return n
 
 
+_POLICY_MARKERS = ("POLICY", "PERMISSION", "DENY")
+
+
+def _policy_deny(code: str) -> bool:
+    """True kalau kode error berarti API key/subaccount tidak boleh pair ini."""
+    return any(m in (code or "").upper() for m in _POLICY_MARKERS)
+
+
+def deny_side(stats: Stats, pair: Pair, side: str, code: str) -> None:
+    """Tandai satu sisi pair ditolak policy: jangan ditembak ulang tiap siklus.
+
+    Bursa mengembalikan ini sebagai `PolyesterApiError` (bukan auth error), jadi
+    dulu lolos dari karantina: WLD-USDT dicoba 2x tiap siklus selamanya
+    (`gagal buy: ERROR_CODE_API_KEY_MARKET_DENY`). Dikarantina **per sisi**
+    karena biasanya hanya satu arah yang ditolak — sisi lain tetap jalan.
+    """
+    bucket = stats.denied_buy if side == "buy" else stats.denied_sell
+    if pair.symbol in bucket:
+        return
+    bucket[pair.symbol] = code or "DENY"
+    log.warning(
+        "%s %s: DITOLAK POLICY (%s) — API key tidak boleh trading pair ini. "
+        "Sisi %s dilewati sampai bot di-restart. Aktifkan di app "
+        "(API key → Permissions) kalau ingin dua sisi.",
+        pair.symbol, side.upper(), bucket[pair.symbol], side.upper())
+
+
 async def place_limit(client, stats: Stats, pair: Pair, side: str, qty: Decimal, ticks: int) -> bool:
     coid = f"{PREFIX}{uuid4().hex[:20]}"
     price = Price.from_ticks(ticks, symbol=pair.symbol)
@@ -705,6 +739,8 @@ async def place_limit(client, stats: Stats, pair: Pair, side: str, qty: Decimal,
                 log.info("%s kena POST_ONLY_CROSS, coba ulang di %s", label,
                          fmt(Decimal(back) / PRICE_DIVISOR))
                 return await place_limit(client, stats, pair, side, qty, back)
+        if _policy_deny(code):
+            deny_side(stats, pair, side, code)
         stats.failed += 1
         stats.reasons[f"gagal {side}: {code or 'error'}"] += 1
         log.warning("GAGAL %s -> %s", label, err_text(e))
@@ -732,6 +768,9 @@ async def place_ioc(client, stats: Stats, pair: Pair, side: str, qty: Decimal, t
         stats.last_taker[pair.symbol] = time.monotonic()
         return True
     except PolyesterApiError as e:
+        code = str(getattr(e, "code", "") or "")
+        if _policy_deny(code):
+            deny_side(stats, pair, side, code)
         stats.failed += 1
         log.warning("GAGAL %s -> %s", label, err_text(e))
         return False
@@ -753,6 +792,9 @@ async def place_market_sell(client, stats: Stats, pair: Pair, qty: Decimal) -> b
         log.info("OK   %s (%s)", label, res.status)
         return True
     except PolyesterApiError as e:
+        code = str(getattr(e, "code", "") or "")
+        if _policy_deny(code):
+            deny_side(stats, pair, "sell", code)
         stats.failed += 1
         log.warning("GAGAL %s -> %s", label, err_text(e))
         return False
@@ -775,6 +817,9 @@ async def place_market_buy(client, stats: Stats, pair: Pair, qty: Decimal) -> bo
         log.info("OK   %s (%s)", label, res.status)
         return True
     except PolyesterApiError as e:
+        code = str(getattr(e, "code", "") or "")
+        if _policy_deny(code):
+            deny_side(stats, pair, "buy", code)
         stats.failed += 1
         log.warning("GAGAL %s -> %s", label, err_text(e))
         return False
@@ -929,7 +974,7 @@ async def quote_pair(client, stats, pair, bal, refs, equity, targets, per_asset,
     base_bal = bal[pair.base]
     placed_any = False
 
-    if "buy" not in keep and allow_buy:
+    if "buy" not in keep and allow_buy and pair.symbol not in stats.denied_buy:
         px = Decimal(buy_t) / PRICE_DIVISOR
         qty = pair.size(notional, px, quote_bal["available"] * Decimal("0.98") / px)
         if qty > 0:
@@ -943,7 +988,7 @@ async def quote_pair(client, stats, pair, bal, refs, equity, targets, per_asset,
                     pair.symbol, fmt(quote_bal["available"], 2), fmt(pair.min_notional, 2),
                     fmt(pair.min_qty))
 
-    if "sell" not in keep and allow_sell:
+    if "sell" not in keep and allow_sell and pair.symbol not in stats.denied_sell:
         px = Decimal(sell_t) / PRICE_DIVISOR
         qty = pair.size(notional, px, base_bal["available"] * Decimal("0.995"))
         if qty > 0:
@@ -973,6 +1018,11 @@ async def taker_hop(client, stats, pair, bid, ask, bid_d, ask_d, notional, ratio
         return
     # Arah utama mengikuti inventory; kalau saldonya tidak cukup, coba arah sebaliknya.
     sides = ("buy", "sell") if ratio < Decimal(1) else ("sell", "buy")
+    # Sisi yang ditolak policy tidak perlu dicoba lagi.
+    sides = tuple(s for s in sides
+                  if pair.symbol not in (stats.denied_buy if s == "buy" else stats.denied_sell))
+    if not sides:
+        return
     for side in sides:
         if side == "buy":
             px, ticks = ask_d, int(ask.ticks)

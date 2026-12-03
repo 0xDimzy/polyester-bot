@@ -97,7 +97,7 @@ disimpan 3 file lama).
 
 | Pesan | Artinya / solusi |
 | --- | --- |
-| `ERROR_CODE_POLICY_MARKET_DENY` | API key tidak diizinkan trading pair itu. Aktifkan di **API key → Permissions**, atau biarkan bot melewatinya |
+| `ERROR_CODE_POLICY_MARKET_DENY` / `ERROR_CODE_API_KEY_MARKET_DENY` | API key tidak diizinkan trading pair itu. Bot melewati **sisi yang ditolak** sampai restart (`ditolak-sisi=N` di ringkasan). Aktifkan di **API key → Permissions** kalau ingin dua sisi |
 | `INSUFFICIENT_FUNDS` + saldo `funding > 0` | dana masih di funding; transfer **funding → trading** |
 | `ERROR_CODE_MIN_NOTIONAL` | order di bawah 5 USDT; naikkan `BOT_ORDER_PCT` |
 | `ERROR_CODE_POST_ONLY_CROSS` | book bergerak saat order dikirim; bot otomatis coba ulang |

@@ -139,8 +139,15 @@ Enam bug yang baru ketahuan saat dipakai di akun sungguhan, bukan saat audit:
    bukan `ENABLED`. Filter allowlist yang ketat membuang 25/25 pair dan bot
    berhenti dengan "Tidak ada pair berquote". Sekarang status dinormalkan dan
    yang ditolak hanya `DISABLED/HALT/SUSPEND/DELIST/PAUSED/CLOSED/UNSPECIFIED`.
-2. **Policy market** — API key bisa dibatasi per market
-   (`ERROR_CODE_POLICY_MARKET_DENY`); pair seperti itu sekarang dikarantina.
+2. **Policy market** — API key bisa dibatasi per market. Karantina versi
+   pertama hanya menangkap `PolyesterAuthError`, sedangkan bursa mengirim
+   `PolyesterApiError` ber-code `ERROR_CODE_API_KEY_MARKET_DENY`. Hasilnya pair
+   itu dicoba **2x tiap siklus selamanya** dan muncul sebagai
+   `gagal buy: ERROR_CODE_API_KEY_MARKET_DENY=1` di setiap ringkasan. Sekarang
+   deteksinya di level `place_limit` / `place_ioc` / `place_market_*` dan
+   dikarantina **per sisi** — biasanya hanya satu arah yang ditolak
+   (`WLD-USDT`: jual jalan, beli ditolak), jadi mengarantina seluruh pair akan
+   membuang volume yang masih bisa didapat.
 3. **Taker bisa match dengan order sendiri** — lihat bagian di bawah, ini yang
    paling merugikan.
 4. **`run_account()` berhenti karena satu request menggantung** — dulu satu

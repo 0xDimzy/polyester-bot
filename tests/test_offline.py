@@ -741,6 +741,48 @@ def test_kas_tipis_semua_pair_tetap_dapat_order() -> None:
           f"total {spent:.2f} USDT dari 120 (terbesar {biggest:.2f})")
 
 
+def test_policy_deny_per_sisi_tidak_diulang() -> None:
+    """Policy deny satu sisi harus dikarantina per sisi, bukan diulang tiap siklus.
+
+    Dari log VPS: WLD-USDT BUY ditolak `ERROR_CODE_API_KEY_MARKET_DENY` dua kali
+    tiap siklus selamanya, karena karantina lama hanya menangkap
+    PolyesterAuthError sedangkan bursa mengirim PolyesterApiError.
+
+    Dipakai ETH-USDT karena di fixture ini ETH memang punya inventori, jadi
+    sisi jualnya benar-benar dipasang (ARB hanya beli).
+    """
+
+    class SideDenied(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts: dict[str, int] = {}
+
+        async def orders_create(self, **kw):
+            key = f"{kw['symbol']}:{kw['side']}"
+            self.attempts[key] = self.attempts.get(key, 0) + 1
+            if kw["symbol"] == "ETH-USDT" and kw["side"] == "buy":
+                raise FakeApiError("API key policy does not allow trading this pair.",
+                                   code="ERROR_CODE_API_KEY_MARKET_DENY")
+            return await super().orders_create(**kw)
+
+    fake = _wire(SideDenied())
+    orig_cycles, orig_delay = bot.MAX_CYCLES, bot.CYCLE_DELAY
+    bot.MAX_CYCLES, bot.CYCLE_DELAY = 2, 0
+    try:
+        asyncio.run(bot.run_account(fake, "test"))
+    finally:
+        bot.MAX_CYCLES, bot.CYCLE_DELAY = orig_cycles, orig_delay
+
+    tries = fake.attempts.get("ETH-USDT:buy")
+    assert tries == 1, f"ETH-USDT buy dicoba {tries}x, harusnya 1x lalu dikarantina"
+    sells = [o for o in fake.created if o["symbol"] == "ETH-USDT" and o["side"] == "sell"]
+    assert sells, "sisi jual ETH-USDT harus tetap jalan walau sisi beli ditolak"
+    assert any(o["side"] == "buy" and o["symbol"] != "ETH-USDT" for o in fake.created), \
+        "pair lain harus tetap memasang order beli"
+    print(f"[ok] policy deny per sisi: ETH buy dicoba 1x lalu dilewati, "
+          f"jual tetap jalan ({len(sells)} order)")
+
+
 TESTS = [
     test_plan_quotes_inside_spread,
     test_plan_quotes_spread_1_tick,
@@ -754,6 +796,7 @@ TESTS = [
     test_multi_account_runs_in_parallel,
     test_all_quotes_include_btc_quoted_pair,
     test_kas_tipis_semua_pair_tetap_dapat_order,
+    test_policy_deny_per_sisi_tidak_diulang,
 ]
 
 
